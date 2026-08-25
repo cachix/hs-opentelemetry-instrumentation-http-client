@@ -1,126 +1,225 @@
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
+-- |
+-- Module      : OpenTelemetry.Instrumentation.HttpClient
+-- Copyright   : (c) Ian Duncan, 2021-2026
+-- License     : BSD-3
+-- Description : Automatic tracing for http-client requests
+-- Stability   : experimental
+--
+-- = Overview
+--
+-- Instruments outbound HTTP requests made with the @http-client@ library.
+-- Creates a @Client@ span for each request and injects trace context into
+-- request headers so downstream services can continue the trace.
+--
+-- = Quick example
+--
+-- The usual approach is to build a 'Manager' with traced settings once; spans
+-- use the tracer from 'OpenTelemetry.Instrumentation.HttpClient.Raw.httpTracerProvider'
+-- (typically the global tracer provider):
+--
+-- @
+-- import Network.HTTP.Client.TLS (tlsManagerSettings)
+-- import OpenTelemetry.Instrumentation.HttpClient
+--   ( httpLbs
+--   , httpClientInstrumentationConfig
+--   , newTracedManager
+--   )
+--
+-- main :: IO ()
+-- main = do
+--   manager <- newTracedManager httpClientInstrumentationConfig tlsManagerSettings
+--   response <- httpLbs request manager
+--   ...
+-- @
+--
+-- For custom manager settings, apply 'OpenTelemetry.Instrumentation.HttpClient.Raw.instrumentManagerSettings'
+-- before @newManager@. You can also use 'tracedHttpRequest' or the prime-suffixed
+-- variants (e.g. 'httpLbs'') for per-call configuration; see the export list below.
+--
+-- = What gets traced
+--
+-- Each outbound request creates a @Client@ span with:
+--
+-- * Span name: @METHOD host@ (e.g. @GET api.example.com@)
+-- * @http.request.method@, @url.full@, @server.address@, @server.port@
+-- * @http.response.status_code@, @http.response.body.size@
+-- * Trace context injected into request headers via the global propagator
+--
+-- [HTTP semantic conventions migration:](https://opentelemetry.io/blog/2023/http-conventions-declared-stable/#migration-plan)
+-- opt in via @OTEL_SEMCONV_STABILITY_OPT_IN@ (@http@, @http/dup@, or default legacy).
 module OpenTelemetry.Instrumentation.HttpClient
-  ( addTracerToManagerSettings,
-    addTracerToManagerSettings',
+  ( -- * Manager-level instrumentation (recommended)
+    instrumentManagerSettings,
+    newTracedManager,
+    httpClientPropagateHeaders,
+
+    -- * Per-request combinator
+    tracedHttpRequest,
+
+    -- * Drop-in replacements (zero-config)
+    withResponse,
+    httpLbs,
+    httpNoBody,
+    responseOpen,
+
+    -- * Drop-in replacements (with config)
+    withResponse',
+    httpLbs',
+    httpNoBody',
+    responseOpen',
+
+    -- * Configuration
+    httpClientInstrumentationConfig,
+    HttpClientInstrumentationConfig (..),
+
+    -- * Re-exports
+    module X,
   )
 where
 
-import Control.Concurrent.Thread.Storage (ThreadStorageMap)
-import qualified Control.Concurrent.Thread.Storage as TS
-import Control.Monad (forM_, when, (>=>))
-import Control.Monad.IO.Class (MonadIO)
-import qualified Data.ByteString.Char8 as B
-import qualified Data.HashMap.Strict as H
-import qualified Data.Text as T
-import qualified Data.Text.Encoding as T
-import qualified Network.HTTP.Client as HTTP
-import qualified Network.HTTP.Types as HTTP
-import qualified OpenTelemetry.Context as Context
-import OpenTelemetry.Context.ThreadLocal as Context
-import OpenTelemetry.Propagator (extract, inject)
+import Control.Monad.IO.Class (MonadIO (..))
+import qualified Data.ByteString.Lazy as L
+import GHC.Stack
+import Network.HTTP.Client as X hiding (httpLbs, httpNoBody, responseOpen, withResponse)
+import qualified Network.HTTP.Client as Client
+import OpenTelemetry.Context.ThreadLocal
+import OpenTelemetry.Instrumentation.HttpClient.Raw
+  ( HttpClientInstrumentationConfig (..),
+    httpClientInstrumentationConfig,
+    httpClientPropagateHeaders,
+    httpTracerProvider,
+    instrumentManagerSettings,
+    instrumentRequest,
+    instrumentResponse,
+    newTracedManager,
+    tracedHttpRequest,
+  )
 import OpenTelemetry.Trace.Core
-import System.IO.Unsafe (unsafePerformIO)
-import UnliftIO.Exception (SomeException, displayException, withException)
+  ( SpanArguments (kind),
+    SpanKind (Client),
+    addAttributesToSpanArguments,
+    callerAttributes,
+    defaultSpanArguments,
+    inSpan'',
+  )
+import UnliftIO (MonadUnliftIO, askRunInIO)
 
--- | Store the current parent span, if available. Used for cleanup.
-type ThreadLocalSpans = ThreadStorageMap (Maybe Span, Span)
+spanArgs :: SpanArguments
+spanArgs = defaultSpanArguments {kind = Client}
 
-threadLocalSpans :: ThreadLocalSpans
-threadLocalSpans = unsafePerformIO TS.newThreadStorageMap
-{-# NOINLINE threadLocalSpans #-}
+-- | 'withResponse' with default instrumentation config.
+--
+-- @since 0.2.0.0
+withResponse ::
+  (MonadUnliftIO m, HasCallStack) =>
+  Client.Request ->
+  Client.Manager ->
+  (Client.Response Client.BodyReader -> m a) ->
+  m a
+withResponse = withResponse' mempty
 
-addTracerToManagerSettings :: (MonadIO m) => HTTP.ManagerSettings -> m HTTP.ManagerSettings
-addTracerToManagerSettings settings = do
-  tp <- getGlobalTracerProvider
-  pure $ addTracerToManagerSettings' tp settings
+-- | 'httpLbs' with default instrumentation config.
+--
+-- @since 0.2.0.0
+httpLbs ::
+  (MonadUnliftIO m, HasCallStack) =>
+  Client.Request ->
+  Client.Manager ->
+  m (Client.Response L.ByteString)
+httpLbs = httpLbs' mempty
 
-addTracerToManagerSettings' :: TracerProvider -> HTTP.ManagerSettings -> HTTP.ManagerSettings
-addTracerToManagerSettings' tp settings = do
-  let tracer = makeTracer tp "hs-opentelemetry-instrumentation-http-client" tracerOptions
+-- | 'httpNoBody' with default instrumentation config.
+--
+-- @since 0.2.0.0
+httpNoBody ::
+  (MonadUnliftIO m, HasCallStack) =>
+  Client.Request ->
+  Client.Manager ->
+  m (Client.Response ())
+httpNoBody = httpNoBody' mempty
 
-  settings
-    { -- NOTE: do not use `managerModifyRequest`.
-      -- It may be called multiple times per request.
-      -- See https://hackage.haskell.org/package/http-client-0.7.17/docs/Network-HTTP-Client.html#v:managerModifyRequest
-      HTTP.managerWrapException = \req e -> do
-        (req', e') <- traceRequest tracer req e
-        HTTP.managerWrapException settings req' e',
-      HTTP.managerModifyResponse = HTTP.managerModifyResponse settings >=> traceResponse tracer
-    }
+-- | 'responseOpen' with default instrumentation config.
+--
+-- @since 0.2.0.0
+responseOpen ::
+  (MonadUnliftIO m, HasCallStack) =>
+  Client.Request ->
+  Client.Manager ->
+  m (Client.Response Client.BodyReader)
+responseOpen = responseOpen' mempty
 
-traceRequest :: (MonadIO m) => Tracer -> HTTP.Request -> IO a -> m (HTTP.Request, IO a)
-traceRequest t req onExceptionHandler = do
-  let url =
-        T.decodeUtf8
-          ((if HTTP.secure req then "https://" else "http://") <> HTTP.host req <> ":" <> B.pack (show $ HTTP.port req) <> HTTP.path req <> HTTP.queryString req)
-      args =
-        defaultSpanArguments
-          { kind = Client,
-            attributes =
-              H.fromList
-                [ ("http.method", toAttribute $ T.decodeUtf8 $ HTTP.method req),
-                  ("http.url", toAttribute url),
-                  ("http.target", toAttribute $ T.decodeUtf8 (HTTP.path req <> HTTP.queryString req)),
-                  ("http.host", toAttribute $ T.decodeUtf8 $ HTTP.host req),
-                  ("http.scheme", toAttribute $ TextAttribute $ if HTTP.secure req then "https" else "http"),
-                  ( "http.flavor",
-                    toAttribute $ case HTTP.requestVersion req of
-                      (HTTP.HttpVersion major minor) -> T.pack (show major <> "." <> show minor)
-                  ),
-                  ( "http.user_agent",
-                    toAttribute $ maybe "" T.decodeUtf8 (lookup HTTP.hUserAgent $ HTTP.requestHeaders req)
-                  )
-                ]
-          }
-  ctxt <- getContext
-  s <- createSpan t ctxt "http.request" args
-  updateName s url
-  Context.adjustContext (Context.insertSpan s)
-  _ <- TS.attach threadLocalSpans (Context.lookupSpan ctxt, s)
+-- | Instrumented 'Client.withResponse' with explicit config.
+--
+-- @since 0.2.0.0
+withResponse' ::
+  (MonadUnliftIO m, HasCallStack) =>
+  HttpClientInstrumentationConfig ->
+  Client.Request ->
+  Client.Manager ->
+  (Client.Response Client.BodyReader -> m a) ->
+  m a
+withResponse' httpConf req man f = do
+  tracer <- httpTracerProvider
+  inSpan'' tracer "withResponse" (addAttributesToSpanArguments callerAttributes spanArgs) $ \_wrSpan -> do
+    ctxt <- getContext
+    req' <- instrumentRequest httpConf ctxt req
+    runInIO <- askRunInIO
+    liftIO $ Client.withResponse req' man $ \resp -> do
+      _ <- instrumentResponse httpConf ctxt resp
+      runInIO $ f resp
 
-  hdrs <- inject (getTracerProviderPropagators $ getTracerTracerProvider t) ctxt (HTTP.requestHeaders req)
-  let req' = req {HTTP.requestHeaders = hdrs}
-  pure (req', onExceptionHandler')
-  where
-    onExceptionHandler' =
-      onExceptionHandler `withException` handleResponseException
+-- | Instrumented 'Client.httpLbs' with explicit config.
+--
+-- @since 0.2.0.0
+httpLbs' ::
+  (MonadUnliftIO m, HasCallStack) =>
+  HttpClientInstrumentationConfig ->
+  Client.Request ->
+  Client.Manager ->
+  m (Client.Response L.ByteString)
+httpLbs' httpConf req man = do
+  tracer <- httpTracerProvider
+  inSpan'' tracer "httpLbs" (addAttributesToSpanArguments callerAttributes spanArgs) $ \_ -> do
+    ctxt <- getContext
+    req' <- instrumentRequest httpConf ctxt req
+    resp <- liftIO $ Client.httpLbs req' man
+    _ <- instrumentResponse httpConf ctxt resp
+    pure resp
 
-    handleResponseException :: SomeException -> IO ()
-    handleResponseException e = do
-      mspans <- TS.lookup threadLocalSpans
-      forM_ mspans $ \(_parent, s) -> do
-        setStatus s $ Error $ T.pack $ displayException e
-        recordException s mempty Nothing e
-        endSpan s Nothing
+-- | Instrumented 'Client.httpNoBody' with explicit config.
+--
+-- @since 0.2.0.0
+httpNoBody' ::
+  (MonadUnliftIO m, HasCallStack) =>
+  HttpClientInstrumentationConfig ->
+  Client.Request ->
+  Client.Manager ->
+  m (Client.Response ())
+httpNoBody' httpConf req man = do
+  tracer <- httpTracerProvider
+  inSpan'' tracer "httpNoBody" (addAttributesToSpanArguments callerAttributes spanArgs) $ \_ -> do
+    ctxt <- getContext
+    req' <- instrumentRequest httpConf ctxt req
+    resp <- liftIO $ Client.httpNoBody req' man
+    _ <- instrumentResponse httpConf ctxt resp
+    pure resp
 
-      cleanupThreadLocalSpan
-
-traceResponse :: (MonadIO m) => Tracer -> HTTP.Response a -> m (HTTP.Response a)
-traceResponse t resp = do
-  ctxt <- getContext
-  ctxt' <- extract (getTracerProviderPropagators $ getTracerTracerProvider t) (HTTP.responseHeaders resp) ctxt
-  _ <- attachContext ctxt'
-  mspans <- TS.lookup threadLocalSpans
-  forM_ mspans $ \(_parent, s) -> do
-    when (HTTP.statusCode (HTTP.responseStatus resp) >= 400) $
-      setStatus s (Error "")
-    addAttributes s $
-      H.fromList
-        [ ("http.status_code", toAttribute $ HTTP.statusCode $ HTTP.responseStatus resp)
-        ]
-    endSpan s Nothing
-
-  cleanupThreadLocalSpan
-
-  pure resp
-
-{-# INLINE cleanupThreadLocalSpan #-}
-cleanupThreadLocalSpan :: forall m. (MonadIO m) => m ()
-cleanupThreadLocalSpan =
-  TS.detach threadLocalSpans >>= mapM_ cleanupSpan'
-  where
-    cleanupSpan' :: (Maybe Span, Span) -> m ()
-    cleanupSpan' (parent, _s) = Context.adjustContext $ \ctx ->
-      maybe (Context.removeSpan ctx) (`Context.insertSpan` ctx) parent
+-- | Instrumented 'Client.responseOpen' with explicit config.
+--
+-- @since 0.2.0.0
+responseOpen' ::
+  (MonadUnliftIO m, HasCallStack) =>
+  HttpClientInstrumentationConfig ->
+  Client.Request ->
+  Client.Manager ->
+  m (Client.Response Client.BodyReader)
+responseOpen' httpConf req man = do
+  tracer <- httpTracerProvider
+  inSpan'' tracer "responseOpen" (addAttributesToSpanArguments callerAttributes spanArgs) $ \_ -> do
+    ctxt <- getContext
+    req' <- instrumentRequest httpConf ctxt req
+    resp <- liftIO $ Client.responseOpen req' man
+    _ <- instrumentResponse httpConf ctxt resp
+    pure resp

@@ -9,8 +9,11 @@ import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Types (status200, status404)
 import qualified Network.Wai as Wai
 import qualified Network.Wai.Handler.Warp as Warp
-import OpenTelemetry.Context.ThreadLocal (attachContext, getContext)
-import OpenTelemetry.Instrumentation.HttpClient (addTracerToManagerSettings)
+import OpenTelemetry.Context.ThreadLocal (attachContext, detachContext, getContext)
+import OpenTelemetry.Instrumentation.HttpClient
+  ( httpClientInstrumentationConfig,
+    instrumentManagerSettings,
+  )
 import OpenTelemetry.Trace
   ( TracerProvider,
     defaultSpanArguments,
@@ -38,7 +41,7 @@ main = withTracer $ \tracerProvider -> do
   rng <- Random.newIOGenM (Random.mkStdGen 42)
   _ <- forkIO $ Warp.run 4567 (app rng)
 
-  settings <- addTracerToManagerSettings HTTP.defaultManagerSettings
+  settings <- instrumentManagerSettings httpClientInstrumentationConfig HTTP.defaultManagerSettings
   manager <- HTTP.newManager settings
 
   -- Wait for the server to start
@@ -67,10 +70,10 @@ client manager _ =
 
 withTracer :: (TracerProvider -> IO a) -> IO a
 withTracer =
-  bracket initializeGlobalTracerProvider shutdownTracerProvider
+  bracket initializeGlobalTracerProvider (void . (`shutdownTracerProvider` Nothing))
 
 tracedPooledMapConcurrentlyN_ :: (MonadIO m, MonadUnliftIO m, Traversable t) => Int -> (a -> m ()) -> t a -> m ()
 tracedPooledMapConcurrentlyN_ numThreads action xs = do
   ctxt <- getContext
-  let wrappedAction x = attachContext ctxt >> action x
+  let wrappedAction x = bracket (attachContext ctxt) detachContext (const $ action x)
   pooledMapConcurrentlyN_ numThreads wrappedAction xs

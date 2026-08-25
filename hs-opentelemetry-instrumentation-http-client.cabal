@@ -1,8 +1,10 @@
 cabal-version:      3.4
 name:               hs-opentelemetry-instrumentation-http-client
-version:            0.3.0.0
--- synopsis:
--- description:
+version:            1.0.0.0
+synopsis:           OpenTelemetry instrumentation for http-client
+description:        Creates spans and metrics for outbound http-client requests.
+homepage:           https://github.com/cachix/hs-opentelemetry-instrumentation-http-client
+bug-reports:        https://github.com/cachix/hs-opentelemetry-instrumentation-http-client/issues
 license:            BSD-3-Clause
 license-file:       LICENSE
 author:             Cachix
@@ -19,15 +21,22 @@ common warnings
 library
     import:           warnings
     exposed-modules:  OpenTelemetry.Instrumentation.HttpClient
+                    , OpenTelemetry.Instrumentation.HttpClient.Raw
+                    , OpenTelemetry.Instrumentation.HttpClient.Simple
     -- other-modules:
     -- other-extensions:
-    build-depends:    base >=4.18 && <5
+    build-depends:    aeson
+                    , base >=4.18 && <5
                     , bytestring
-                    , hs-opentelemetry-api ==0.3.*
+                    , case-insensitive
+                    , conduit
+                    , hs-opentelemetry-api ==1.0.*
+                    , hs-opentelemetry-instrumentation-conduit ==1.0.*
+                    , hs-opentelemetry-semantic-conventions >=1.40 && <2
                     , http-client
+                    , http-conduit
                     , http-types
                     , text
-                    , thread-utils-context
                     , unliftio
                     , unordered-containers
     hs-source-dirs:   src
@@ -35,15 +44,27 @@ library
 
 test-suite hs-opentelemetry-instrumentation-http-client-test
     import:           warnings
+    ghc-options:      -threaded
     default-language: Haskell2010
     -- other-modules:
     -- other-extensions:
     type:             exitcode-stdio-1.0
     hs-source-dirs:   test
-    main-is:          Main.hs
-    build-depends:
-        base ^>=4.18.2.1,
-        hs-opentelemetry-instrumentation-http-client
+    main-is:          Spec.hs
+    build-depends:    base >=4.18 && <5
+                    , hs-opentelemetry-api ==1.0.*
+                    , hs-opentelemetry-exporter-in-memory ==1.0.*
+                    , hs-opentelemetry-instrumentation-http-client
+                    , hs-opentelemetry-sdk ==1.0.*
+                    , hs-opentelemetry-semantic-conventions >=1.40 && <2
+                    , hspec
+                    , http-client
+                    , http-types
+                    , text
+                    , unliftio
+                    , unordered-containers
+                    , wai
+                    , warp
 
 benchmark stress-test
   ghc-options:         -O2 -Wall -threaded -fprof-auto -rtsopts "-with-rtsopts=-N"
@@ -51,13 +72,18 @@ benchmark stress-test
   type:                exitcode-stdio-1.0
   hs-source-dirs:      bench
   default-language:    Haskell2010
-  build-depends:       base
+  build-depends:       base >=4.18 && <5
                      , bytestring
+                     , hs-opentelemetry-api ==1.0.*
                      , hs-opentelemetry-instrumentation-http-client
-                     , hs-opentelemetry-sdk
+                     , hs-opentelemetry-sdk ==1.0.*
                      , http-client
                      , http-types
                      , random
                      , wai
                      , warp
                      , unliftio
+
+source-repository head
+    type:     git
+    location: https://github.com/cachix/hs-opentelemetry-instrumentation-http-client.git
